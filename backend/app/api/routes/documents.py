@@ -1,18 +1,25 @@
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
-from backend.app.schemas.document import DocumentExtractionResponse
+from backend.app.schemas.common_document import CommonDocument
+from backend.app.schemas.document import DocumentExtractionResponse, ExtractedPage
+from backend.app.services.document_ingestion import (
+    DocumentIngestionService,
+    DocumentTooLargeError,
+    EmptyDocumentError,
+    UnsupportedDocumentFormatError,
+)
 from backend.app.services.pdf_text_extractor import (
     EncryptedPDFError,
     InvalidPDFError,
     MAX_PDF_PAGES,
     PDFPageLimitError,
-    extract_pdf_text,
 )
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 UPLOAD_READ_CHUNK_BYTES = 64 * 1024
+ingestion_service = DocumentIngestionService()
 
 
 def _read_limited_upload(file: UploadFile) -> bytes:
@@ -34,6 +41,24 @@ def _read_limited_upload(file: UploadFile) -> bytes:
     return bytes(content)
 
 
+def _to_extraction_response(document: CommonDocument) -> DocumentExtractionResponse:
+    """Adapt the common model to the unchanged page-based API response."""
+    page_count = document.metadata.properties["page_count"]
+    text_by_page = {
+        element.source.page_number: element.content
+        for element in document.elements
+        if element.source.page_number is not None and isinstance(element.content, str)
+    }
+    return DocumentExtractionResponse(
+        filename=document.metadata.filename,
+        page_count=page_count,
+        pages=[
+            ExtractedPage(page_number=number, text=text_by_page.get(number, ""))
+            for number in range(1, page_count + 1)
+        ],
+    )
+
+
 @router.post("/extract", response_model=DocumentExtractionResponse)
 def extract_document(file: UploadFile = File(...)) -> DocumentExtractionResponse:
     try:
@@ -45,7 +70,17 @@ def extract_document(file: UploadFile = File(...)) -> DocumentExtractionResponse
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
         try:
-            return extract_pdf_text(pdf_bytes, filename=file.filename or "document.pdf")
+            document = ingestion_service.ingest(
+                pdf_bytes,
+                filename=file.filename or "document.pdf",
+                media_type=file.content_type,
+            )
+        except EmptyDocumentError:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.") from None
+        except DocumentTooLargeError:
+            raise HTTPException(status_code=413, detail="File must be 10 MB or smaller.") from None
+        except UnsupportedDocumentFormatError:
+            raise HTTPException(status_code=400, detail="The uploaded file is not a valid PDF.") from None
         except InvalidPDFError:
             raise HTTPException(status_code=400, detail="The uploaded file is not a valid PDF.") from None
         except EncryptedPDFError:
@@ -55,5 +90,7 @@ def extract_document(file: UploadFile = File(...)) -> DocumentExtractionResponse
                 status_code=400,
                 detail=f"PDF cannot contain more than {MAX_PDF_PAGES} pages.",
             ) from None
+
+        return _to_extraction_response(document)
     finally:
         file.file.close()
