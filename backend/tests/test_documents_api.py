@@ -1,8 +1,13 @@
+import hashlib
+
 import pymupdf
+import pytest
 from fastapi.testclient import TestClient
 
 import backend.app.api.routes.documents as documents_route
 import backend.app.services.pdf_text_extractor as legacy_pdf_facade
+from backend.app.db.session import get_db
+from backend.app.models import DocumentStatus
 from backend.app.schemas.common_document import (
     CommonDocument,
     DocumentElement,
@@ -11,9 +16,55 @@ from backend.app.schemas.common_document import (
 )
 from backend.app.api.routes.documents import MAX_FILE_SIZE_BYTES
 from backend.app.main import app
+from backend.app.services.document_service import DocumentService
 from backend.app.services.pdf_text_extractor import extract_pdf_text
+from backend.app.services.storage.local import LocalStorage
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolate_document_persistence(monkeypatch, tmp_path):
+    class FakeSession:
+        def __init__(self):
+            self.documents = []
+
+        def begin(self):
+            session = self
+
+            class Transaction:
+                async def __aenter__(self):
+                    return None
+
+                async def __aexit__(self, exception_type, _exception, _traceback):
+                    if exception_type is not None:
+                        session.documents.clear()
+
+            return Transaction()
+
+        def add(self, document):
+            self.documents.append(document)
+
+        async def flush(self):
+            return None
+
+    session = FakeSession()
+    storage = LocalStorage(tmp_path / "documents")
+    previous_override = app.dependency_overrides.get(get_db)
+    had_previous_override = get_db in app.dependency_overrides
+
+    async def override_get_db():
+        yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    monkeypatch.setattr(documents_route, "document_service", DocumentService(storage))
+    try:
+        yield session, storage
+    finally:
+        if had_previous_override:
+            app.dependency_overrides[get_db] = previous_override
+        else:
+            app.dependency_overrides.pop(get_db, None)
 
 
 def make_pdf(page_texts: list[str]) -> bytes:
@@ -54,6 +105,26 @@ def test_extract_endpoint_returns_contract_for_multiple_pages():
             {"page_number": 2, "text": "Second page\n"},
         ],
     }
+
+
+def test_successful_upload_persists_document_without_changing_response(isolate_document_persistence):
+    session, storage = isolate_document_persistence
+    content = make_pdf(["Persisted PDF"])
+
+    response = upload_pdf("persisted.pdf", content)
+
+    assert response.status_code == 200
+    assert set(response.json()) == {"filename", "page_count", "pages"}
+    assert response.json()["filename"] == "persisted.pdf"
+    assert len(session.documents) == 1
+    document = session.documents[0]
+    assert storage.read(document.storage_key) == content
+    assert document.checksum == hashlib.sha256(content).hexdigest()
+    assert document.filename == "persisted.pdf"
+    assert document.file_type == "pdf"
+    assert document.mime_type == "application/pdf"
+    assert document.page_count == 1
+    assert document.status is DocumentStatus.COMPLETED
 
 
 def test_extract_endpoint_matches_legacy_facade_for_blank_pages():

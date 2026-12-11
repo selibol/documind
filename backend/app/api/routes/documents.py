@@ -1,7 +1,12 @@
-from fastapi import APIRouter, File, HTTPException, UploadFile
+import asyncio
 
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.db.session import get_db
 from backend.app.schemas.common_document import CommonDocument
 from backend.app.schemas.document import DocumentExtractionResponse, ExtractedPage
+from backend.app.services.document_service import DocumentService, DocumentServiceError
 from backend.app.services.document_ingestion import (
     DocumentIngestionService,
     DocumentTooLargeError,
@@ -14,12 +19,14 @@ from backend.app.services.pdf_text_extractor import (
     MAX_PDF_PAGES,
     PDFPageLimitError,
 )
+from backend.app.services.storage.local import LocalStorage
 
 router = APIRouter(prefix="/api/v1/documents", tags=["documents"])
 
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024
 UPLOAD_READ_CHUNK_BYTES = 64 * 1024
 ingestion_service = DocumentIngestionService()
+document_service = DocumentService(storage=LocalStorage())
 
 
 def _read_limited_upload(file: UploadFile) -> bytes:
@@ -60,17 +67,21 @@ def _to_extraction_response(document: CommonDocument) -> DocumentExtractionRespo
 
 
 @router.post("/extract", response_model=DocumentExtractionResponse)
-def extract_document(file: UploadFile = File(...)) -> DocumentExtractionResponse:
+async def extract_document(
+    file: UploadFile = File(...),
+    session: AsyncSession = Depends(get_db),
+) -> DocumentExtractionResponse:
     try:
         if file.size == 0:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
-        pdf_bytes = _read_limited_upload(file)
+        pdf_bytes = await asyncio.to_thread(_read_limited_upload, file)
         if not pdf_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
         try:
-            document = ingestion_service.ingest(
+            document = await asyncio.to_thread(
+                ingestion_service.ingest,
                 pdf_bytes,
                 filename=file.filename or "document.pdf",
                 media_type=file.content_type,
@@ -89,6 +100,21 @@ def extract_document(file: UploadFile = File(...)) -> DocumentExtractionResponse
             raise HTTPException(
                 status_code=400,
                 detail=f"PDF cannot contain more than {MAX_PDF_PAGES} pages.",
+            ) from None
+
+        try:
+            await document_service.create_document(
+                session,
+                content=pdf_bytes,
+                filename=document.metadata.filename,
+                file_type=document.metadata.format,
+                mime_type=document.metadata.media_type or "application/pdf",
+                page_count=document.metadata.properties["page_count"],
+            )
+        except DocumentServiceError:
+            raise HTTPException(
+                status_code=500,
+                detail="Unable to store document.",
             ) from None
 
         return _to_extraction_response(document)
